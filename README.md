@@ -97,4 +97,4 @@ Use `mcplot results/default` to view the histograms. The default example gives d
 
 ## Citation
 
-When using this model in research, cite the accompanying FANTASTIC instrument-design paper and report the repository revision and run parameters. The instrument concept and digital twin are described in the ICANS XXV conference contribution. [Kyriakos Karyos and Xavier Fabrèges, ICANS XXV (2026)](https://indico.ess.eu/event/3811/contributions/24475/)
+When using this model in research, cite the accompanying FANTASTIC instrument-design paper and report the repository revision and run parameters.

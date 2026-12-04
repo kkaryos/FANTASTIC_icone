@@ -2,7 +2,7 @@
 * McStas instrument description
 *
 * %Identification
-* Written by: Kyriakos Karyos
+* Written by: Kyriakos Karyos and Xavier Fabrèges
 * %INSTRUMENT_SITE: ICONE
 *
 * Simplified McStas model of the FANTASTIC indirect-geometry TOF spectrometer.
