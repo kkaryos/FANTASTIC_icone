@@ -83,8 +83,14 @@ DECLARE
     const double tube_length = 22.0 * 0.0254;  /* 22 in */
     const double tube_gap = 0.0002;           /* Gap between the two tube surfaces */
     const double line_half_width = 1e-10;     /* meV, a nearly sharp inelastic line */
+    double minimum_scattering_energy;
     double maximum_filtered_speed;
     char tube_options[128];
+%}
+
+USERVARS
+%{
+    int sample_scattered;
 %}
 
 INITIALIZE
@@ -135,11 +141,13 @@ INITIALIZE
     analyser_rh = -sample_to_analyser;
     analyser_rv = -2.0 * sample_to_analyser * sin(DEG2RAD * bragg_angle);
 
+    minimum_scattering_energy = sample_energy_transfer > 0
+        ? sample_energy_transfer + line_half_width : 0;
     maximum_filtered_speed = filter_cutoff > 0 ? speed_wavelength / filter_cutoff : INFINITY;
 
-    /* Each ideal tube records two longitudinal bins and 1000 TOF bins. */
+    /* Local y runs along the tube. Bin it into 128 positions and record 1000 TOF bins. */
     snprintf(tube_options, sizeof(tube_options),
-             "cylinder y bins=2 t limits=[%.12g %.12g] bins=1000", tof_min, tof_max);
+             "cylinder y bins=128 t limits=[%.12g %.12g] bins=1000", tof_min, tof_max);
 %}
 
 TRACE
@@ -159,6 +167,7 @@ EXTEND %{
     /* Simulate one rectangular pulse and scale to the model duty cycle. */
     t = pulse_duration * rand01();
     p *= source_weight_scale;
+    sample_scattered = 0;
 %}
 
 COMPONENT guide = Elliptic_guide_gravity(
@@ -179,8 +188,9 @@ AT (0, 0, 0) RELATIVE guide_out
 COMPONENT samp_pos = Arm()
 AT (0, 0, guide_to_sample) RELATIVE guide_out
 
-/* Single incoherent scattering in a cylinder. Incoherent uses the elastic
- * branch when deltaE is zero, so a nonzero transfer needs a small line width. */
+/* Incoherent uses the elastic branch when deltaE is zero. For an inelastic
+ * line, evaluate scattering only when the final energy stays positive
+ * across that line. Incoherent otherwise logs a NaN velocity in ray traces. */
 COMPONENT sample_inc = Incoherent(
     radius = radius_, yheight = height, order = 1, p_interact = 1,
     Etrans = sample_energy_transfer,
@@ -190,10 +200,17 @@ COMPONENT sample_inc = Incoherent(
     target_x = sin(DEG2RAD * bank_centre_angle),
     target_z = cos(DEG2RAD * bank_centre_angle),
     focus_aw = 180, focus_ah = 3)
+WHEN (VS2E * (vx*vx + vy*vy + vz*vz) > minimum_scattering_energy)
 AT (0, 0, 0) RELATIVE samp_pos
 EXTEND %{
-    /* Incoherent can return a non-finite speed for a negative final energy. */
-    if (!SCATTERED || !isfinite(vx*vx + vy*vy + vz*vz))
+    sample_scattered = SCATTERED;
+%}
+
+/* Pass only neutrons that scattered in the sample to the analyser bank. */
+COMPONENT sample_exit = Arm()
+AT (0, 0, 0) RELATIVE samp_pos
+EXTEND %{
+    if (!sample_scattered)
         ABSORB;
 %}
 
