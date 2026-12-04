@@ -96,10 +96,8 @@ McStas writes `mccode.sim` and the monitor files to the output directory.
 | File | Contents |
 | --- | --- |
 | `l_guide_out.dat` | Incident wavelength spectrum just after the guide |
-| `l_filter.dat` | Outgoing wavelength spectrum after the cutoff, up to 6.714 Å |
 | `tube1_det0.dat` through `tube2_det29.dat` | Two tube monitors per channel, each with 128 position bins along the tube (local `y`) and 1,000 TOF bins in seconds |
 
-Use `mcplot results/default` to view the histograms. The default example gives detector signal around 27 ms. Individual tube files can have zero counts in a short run. Intensities are Monte Carlo weights and depend on the source spectrum and the simplifications above.
 
 ## Citation
 
