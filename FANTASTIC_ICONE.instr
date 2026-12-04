@@ -1,0 +1,1014 @@
+/*******************************************************************************
+* McStas instrument description
+*
+* %Identification
+* Written by: Kyriakos Karyos
+* %INSTRUMENT_SITE: ICONE
+*
+* Simplified McStas model of the FANTASTIC indirect-geometry TOF spectrometer.
+*
+* %Description
+* Companion model for the FANTASTIC instrument-design paper. It traces neutrons
+* from a pulsed ICONE source through an elliptic guide, a cylindrical sample,
+* an artificial long-pass wavelength filter, and 30 graphite analyser channels with two
+* position-sensitive tube monitors per channel.
+*
+* The instrument started as a McStasScript export.
+*
+* %Parameters
+* linx: [m] Horizontal focal point to guide entrance.
+* liny: [m] Vertical focal point to guide entrance.
+* loutx: [m] Guide exit to horizontal focal point.
+* louty: [m] Guide exit to vertical focal point.
+* lambda_f: [AA] Nominal final wavelength selected by first-order PG(002).
+* offset: [deg] Azimuth of analyser 0 from the incident beam towards +x.
+* lambda_min: [AA] Lower incident wavelength at the source.
+* lambda_max: [AA] Upper incident wavelength. Use 0 for one source period at the sample.
+* radius_: [m] Sample cylinder radius.
+* height: [m] Sample cylinder height.
+* sample_energy_transfer: [meV] Energy lost by the neutron at the sample.
+* filter_cutoff: [AA] Minimum wavelength transmitted by the artificial filter. Use 0 to disable it.
+* tof_min: [s] Lower detector time-of-flight histogram bound.
+* tof_max: [s] Upper detector time-of-flight histogram bound.
+*
+* %Link
+* https://indico.ess.eu/event/3811/contributions/24475/
+*
+* %End
+*******************************************************************************/
+
+DEFINE INSTRUMENT FANTASTIC_ICONE (
+    double linx = 0.611423,
+    double liny = 1.04627,
+    double loutx = 1.68246,
+    double louty = 1.94531,
+    double lambda_f = 4,
+    double offset = 0,
+    double lambda_min = 1.8,
+    double lambda_max = 0,
+    double radius_ = 0.005,
+    double height = 0.02,
+    double sample_energy_transfer = 6,
+    double filter_cutoff = 4,
+    double tof_min = 0.019,
+    double tof_max = 0.041
+)
+
+DECLARE
+%{
+    /* Primary flight path and pulse settings. Lengths are in metres. */
+    const double source_to_guide = 0.5;
+    const double guide_length = 35.0;
+    const double guide_to_sample = 1.5;
+    const double guide_mid_size = 0.12;
+    const double source_frequency = 50.0;       /* Hz */
+    const double pulse_duration = 400e-6;      /* s */
+    const double reference_duty_cycle = 0.04; /* Source spectrum reference */
+    const double speed_wavelength = 3956.0;   /* v [m/s] times wavelength [AA] */
+    double source_weight_scale;
+    double incident_lambda_max;
+
+    /* Common analyser geometry. Angles passed to McStas rotations are in degrees. */
+    const double sample_to_analyser = 0.858;
+    const double analyser_pitch = 4.0;
+    const double graphite_spacing = 3.357;    /* PG(002) d-spacing in AA */
+    double bank_centre_angle;
+    double bragg_angle;
+    double analyser_rh;
+    double analyser_rv;
+
+    const double collimator_drop = 0.25;      /* Vertical distance below analyser */
+    const double detector_drop = 0.50;        /* Vertical distance below analyser */
+    const double tube_diameter = 0.75 * 0.0254; /* 0.75 in */
+    const double tube_length = 22.0 * 0.0254;  /* 22 in */
+    const double tube_gap = 0.0002;           /* Gap between the two tube surfaces */
+    const double line_half_width = 1e-10;     /* meV, a nearly sharp inelastic line */
+    double maximum_filtered_speed;
+    char tube_options[128];
+%}
+
+INITIALIZE
+%{
+    const double primary_flight_path = source_to_guide + guide_length + guide_to_sample;
+    const double spectrum_min = 0.1;  /* Limits in icone_moderator_brightness.dat, in AA */
+    const double spectrum_max = 19.9;
+
+    if (!isfinite(linx) || !isfinite(liny) || !isfinite(loutx) || !isfinite(louty)
+        || linx <= 0 || liny <= 0 || loutx <= 0 || louty <= 0) {
+        fprintf(stderr, "FANTASTIC: guide focal distances must be finite and positive (m).\n");
+        exit(EXIT_FAILURE);
+    }
+    if (!isfinite(lambda_f) || lambda_f <= 0 || lambda_f >= 2.0 * graphite_spacing
+        || !isfinite(offset)) {
+        fprintf(stderr, "FANTASTIC: lambda_f must be between 0 and %.3f AA (exclusive), and offset must be finite.\n",
+                2.0 * graphite_spacing);
+        exit(EXIT_FAILURE);
+    }
+    if (!isfinite(radius_) || !isfinite(height) || radius_ <= 0 || height <= 0
+        || !isfinite(sample_energy_transfer)) {
+        fprintf(stderr, "FANTASTIC: sample dimensions must be finite and positive (m), and sample_energy_transfer must be finite.\n");
+        exit(EXIT_FAILURE);
+    }
+    if (!isfinite(filter_cutoff) || filter_cutoff < 0
+        || !isfinite(tof_min) || !isfinite(tof_max) || tof_min < 0 || tof_max <= tof_min) {
+        fprintf(stderr, "FANTASTIC: require filter_cutoff >= 0 AA and 0 <= tof_min < tof_max (s), all finite.\n");
+        exit(EXIT_FAILURE);
+    }
+
+    /* Convert one pulse period to wavelength bandwidth over the primary flight path. */
+    incident_lambda_max = lambda_max == 0
+        ? lambda_min + speed_wavelength / (source_frequency * primary_flight_path)
+        : lambda_max;
+    if (!isfinite(lambda_min) || !isfinite(incident_lambda_max)
+        || lambda_min < spectrum_min || incident_lambda_max > spectrum_max
+        || incident_lambda_max <= lambda_min) {
+        fprintf(stderr, "FANTASTIC: the incident wavelength band must be increasing and within %.1f to %.1f AA.\n",
+                spectrum_min, spectrum_max);
+        exit(EXIT_FAILURE);
+    }
+
+    source_weight_scale = source_frequency * pulse_duration / reference_duty_cycle;
+
+    /* Channel centres are numbered 0 to 29. Centre the sample focus on the bank. */
+    bank_centre_angle = fmod(offset, 360.0) + 0.5 * 29 * analyser_pitch;
+    bragg_angle = RAD2DEG * asin(lambda_f / (2.0 * graphite_spacing));
+    analyser_rh = -sample_to_analyser;
+    analyser_rv = -2.0 * sample_to_analyser * sin(DEG2RAD * bragg_angle);
+
+    maximum_filtered_speed = filter_cutoff > 0 ? speed_wavelength / filter_cutoff : INFINITY;
+
+    /* Each ideal tube records two longitudinal bins and 1000 TOF bins. */
+    snprintf(tube_options, sizeof(tube_options),
+             "cylinder y bins=2 t limits=[%.12g %.12g] bins=1000", tof_min, tof_max);
+%}
+
+TRACE
+
+COMPONENT Origin = Progress_bar(percent = 10)
+AT (0, 0, 0) ABSOLUTE
+
+/* A rectangular moderator aperture samples the tabulated ICONE brightness.
+ * target_index = 1 aims the source at the next component, the guide entrance. */
+COMPONENT source = Source_gen(
+    flux_file = "icone_moderator_brightness.dat", flux_file_perAA = 1,
+    xwidth = 0.030, yheight = 0.042,
+    focus_xw = 0.04, focus_yh = 0.04, target_index = 1,
+    Lmin = lambda_min, Lmax = incident_lambda_max)
+AT (0, 0, 0) RELATIVE Origin
+EXTEND %{
+    /* Simulate one rectangular pulse and scale to the model duty cycle. */
+    t = pulse_duration * rand01();
+    p *= source_weight_scale;
+%}
+
+COMPONENT guide = Elliptic_guide_gravity(
+    l = guide_length, xwidth = guide_mid_size, yheight = guide_mid_size,
+    linxw = linx, linyh = liny, loutxw = loutx, loutyh = louty,
+    dimensionsAt = "mid", option = "ellipse",
+    R0 = 0.99, Qc = 0.0218, alpha = 6.07, m = 4, W = 0.003)
+AT (0, 0, source_to_guide) RELATIVE source
+
+COMPONENT guide_out = Arm()
+AT (0, 0, guide_length) RELATIVE guide
+
+COMPONENT l_guide_out = L_monitor(
+    filename = "l_guide_out.dat", nL = 100, xwidth = 1, yheight = 1,
+    Lmin = lambda_min, Lmax = incident_lambda_max, restore_neutron = 1)
+AT (0, 0, 0) RELATIVE guide_out
+
+COMPONENT samp_pos = Arm()
+AT (0, 0, guide_to_sample) RELATIVE guide_out
+
+/* Single incoherent scattering in a cylinder. Incoherent uses the elastic
+ * branch when deltaE is zero, so a nonzero transfer needs a small line width. */
+COMPONENT sample_inc = Incoherent(
+    radius = radius_, yheight = height, order = 1, p_interact = 1,
+    Etrans = sample_energy_transfer,
+    deltaE = (sample_energy_transfer == 0 ? 0 : line_half_width),
+    sigma_abs = 5.08, sigma_inc = 5.08, Vc = 13.827,
+    target_index = 0,
+    target_x = sin(DEG2RAD * bank_centre_angle),
+    target_z = cos(DEG2RAD * bank_centre_angle),
+    focus_aw = 180, focus_ah = 3)
+AT (0, 0, 0) RELATIVE samp_pos
+EXTEND %{
+    /* Incoherent can return a non-finite speed for a negative final energy. */
+    if (!SCATTERED || !isfinite(vx*vx + vy*vy + vz*vz))
+        ABSORB;
+%}
+
+/* Artificial long-pass wavelength filter applied after sample scattering. */
+COMPONENT filter_arm = Arm()
+AT (0, 0, 0) RELATIVE samp_pos
+ROTATED (0, bank_centre_angle, 0) RELATIVE samp_pos
+EXTEND %{
+    if (sqrt(vx*vx + vy*vy + vz*vz) > maximum_filtered_speed)
+        ABSORB;
+%}
+
+/* Place the diagnostic just outside the sample and only monitor forward crossings. */
+COMPONENT l_filter = L_monitor(
+    filename = "l_filter.dat", nL = 100, xwidth = 1, yheight = 1,
+    Lmin = 0, Lmax = 2.0 * graphite_spacing, restore_neutron = 1)
+WHEN (vz > 0)
+AT (0, 0, radius_ + 0.003) RELATIVE filter_arm
+
+/* Analyser frames follow the radial ray and roll 90 degrees so diffraction
+ * takes place in the vertical plane. Every channel uses the same Bragg angle. */
+COMPONENT ana_arm0 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 0 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 0 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 0 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm1 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 1 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 1 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 1 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm2 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 2 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 2 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 2 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm3 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 3 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 3 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 3 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm4 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 4 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 4 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 4 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm5 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 5 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 5 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 5 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm6 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 6 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 6 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 6 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm7 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 7 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 7 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 7 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm8 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 8 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 8 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 8 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm9 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 9 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 9 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 9 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm10 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 10 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 10 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 10 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm11 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 11 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 11 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 11 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm12 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 12 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 12 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 12 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm13 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 13 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 13 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 13 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm14 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 14 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 14 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 14 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm15 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 15 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 15 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 15 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm16 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 16 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 16 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 16 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm17 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 17 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 17 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 17 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm18 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 18 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 18 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 18 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm19 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 19 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 19 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 19 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm20 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 20 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 20 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 20 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm21 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 21 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 21 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 21 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm22 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 22 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 22 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 22 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm23 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 23 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 23 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 23 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm24 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 24 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 24 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 24 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm25 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 25 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 25 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 25 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm26 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 26 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 26 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 26 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm27 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 27 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 27 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 27 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm28 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 28 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 28 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 28 * analyser_pitch), 90) RELATIVE samp_pos
+
+COMPONENT ana_arm29 = Arm()
+AT (sample_to_analyser * sin(DEG2RAD * (fmod(offset, 360.0) + 29 * analyser_pitch)),
+    0, sample_to_analyser * cos(DEG2RAD * (fmod(offset, 360.0) + 29 * analyser_pitch))) RELATIVE samp_pos
+ROTATED (0, (fmod(offset, 360.0) + 29 * analyser_pitch), 90) RELATIVE samp_pos
+
+/* Split rays once before the analyser group to improve reflection statistics.
+ * The group lets each ray try successive crystals until one reflects it. */
+SPLIT 100 COMPONENT analyser_split = Arm()
+AT (0, 0, 0) RELATIVE samp_pos
+
+COMPONENT monochromator0 = Monochromator_curved(
+    DM = graphite_spacing, order = 1, r0 = 0.99,
+    width = 0.07, height = 0.03, gap = 0.0005, NH = 11, NV = 11,
+    mosaich = 30, mosaicv = 30, RH = analyser_rh, RV = analyser_rv)
+AT (0, 0, 0) RELATIVE ana_arm0
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm0
+GROUP analysers
+
+COMPONENT monochromator1 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm1
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm1
+GROUP analysers
+
+COMPONENT monochromator2 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm2
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm2
+GROUP analysers
+
+COMPONENT monochromator3 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm3
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm3
+GROUP analysers
+
+COMPONENT monochromator4 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm4
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm4
+GROUP analysers
+
+COMPONENT monochromator5 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm5
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm5
+GROUP analysers
+
+COMPONENT monochromator6 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm6
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm6
+GROUP analysers
+
+COMPONENT monochromator7 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm7
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm7
+GROUP analysers
+
+COMPONENT monochromator8 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm8
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm8
+GROUP analysers
+
+COMPONENT monochromator9 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm9
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm9
+GROUP analysers
+
+COMPONENT monochromator10 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm10
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm10
+GROUP analysers
+
+COMPONENT monochromator11 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm11
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm11
+GROUP analysers
+
+COMPONENT monochromator12 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm12
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm12
+GROUP analysers
+
+COMPONENT monochromator13 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm13
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm13
+GROUP analysers
+
+COMPONENT monochromator14 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm14
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm14
+GROUP analysers
+
+COMPONENT monochromator15 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm15
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm15
+GROUP analysers
+
+COMPONENT monochromator16 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm16
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm16
+GROUP analysers
+
+COMPONENT monochromator17 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm17
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm17
+GROUP analysers
+
+COMPONENT monochromator18 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm18
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm18
+GROUP analysers
+
+COMPONENT monochromator19 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm19
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm19
+GROUP analysers
+
+COMPONENT monochromator20 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm20
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm20
+GROUP analysers
+
+COMPONENT monochromator21 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm21
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm21
+GROUP analysers
+
+COMPONENT monochromator22 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm22
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm22
+GROUP analysers
+
+COMPONENT monochromator23 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm23
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm23
+GROUP analysers
+
+COMPONENT monochromator24 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm24
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm24
+GROUP analysers
+
+COMPONENT monochromator25 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm25
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm25
+GROUP analysers
+
+COMPONENT monochromator26 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm26
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm26
+GROUP analysers
+
+COMPONENT monochromator27 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm27
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm27
+GROUP analysers
+
+COMPONENT monochromator28 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm28
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm28
+GROUP analysers
+
+COMPONENT monochromator29 = COPY(monochromator0)
+AT (0, 0, 0) RELATIVE ana_arm29
+ROTATED (0, -bragg_angle, 0) RELATIVE ana_arm29
+GROUP analysers
+
+/* Detector frames are referenced to the analyser mounting positions.
+ * Local +z points down and local y runs along the tubes in the radial direction.
+ * The detector bank stays fixed as the Bragg angle shifts the hit along a tube. */
+COMPONENT det_pos0 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm0
+ROTATED (0, -90, 90) RELATIVE ana_arm0
+
+COMPONENT det_pos1 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm1
+ROTATED (0, -90, 90) RELATIVE ana_arm1
+
+COMPONENT det_pos2 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm2
+ROTATED (0, -90, 90) RELATIVE ana_arm2
+
+COMPONENT det_pos3 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm3
+ROTATED (0, -90, 90) RELATIVE ana_arm3
+
+COMPONENT det_pos4 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm4
+ROTATED (0, -90, 90) RELATIVE ana_arm4
+
+COMPONENT det_pos5 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm5
+ROTATED (0, -90, 90) RELATIVE ana_arm5
+
+COMPONENT det_pos6 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm6
+ROTATED (0, -90, 90) RELATIVE ana_arm6
+
+COMPONENT det_pos7 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm7
+ROTATED (0, -90, 90) RELATIVE ana_arm7
+
+COMPONENT det_pos8 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm8
+ROTATED (0, -90, 90) RELATIVE ana_arm8
+
+COMPONENT det_pos9 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm9
+ROTATED (0, -90, 90) RELATIVE ana_arm9
+
+COMPONENT det_pos10 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm10
+ROTATED (0, -90, 90) RELATIVE ana_arm10
+
+COMPONENT det_pos11 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm11
+ROTATED (0, -90, 90) RELATIVE ana_arm11
+
+COMPONENT det_pos12 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm12
+ROTATED (0, -90, 90) RELATIVE ana_arm12
+
+COMPONENT det_pos13 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm13
+ROTATED (0, -90, 90) RELATIVE ana_arm13
+
+COMPONENT det_pos14 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm14
+ROTATED (0, -90, 90) RELATIVE ana_arm14
+
+COMPONENT det_pos15 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm15
+ROTATED (0, -90, 90) RELATIVE ana_arm15
+
+COMPONENT det_pos16 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm16
+ROTATED (0, -90, 90) RELATIVE ana_arm16
+
+COMPONENT det_pos17 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm17
+ROTATED (0, -90, 90) RELATIVE ana_arm17
+
+COMPONENT det_pos18 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm18
+ROTATED (0, -90, 90) RELATIVE ana_arm18
+
+COMPONENT det_pos19 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm19
+ROTATED (0, -90, 90) RELATIVE ana_arm19
+
+COMPONENT det_pos20 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm20
+ROTATED (0, -90, 90) RELATIVE ana_arm20
+
+COMPONENT det_pos21 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm21
+ROTATED (0, -90, 90) RELATIVE ana_arm21
+
+COMPONENT det_pos22 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm22
+ROTATED (0, -90, 90) RELATIVE ana_arm22
+
+COMPONENT det_pos23 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm23
+ROTATED (0, -90, 90) RELATIVE ana_arm23
+
+COMPONENT det_pos24 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm24
+ROTATED (0, -90, 90) RELATIVE ana_arm24
+
+COMPONENT det_pos25 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm25
+ROTATED (0, -90, 90) RELATIVE ana_arm25
+
+COMPONENT det_pos26 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm26
+ROTATED (0, -90, 90) RELATIVE ana_arm26
+
+COMPONENT det_pos27 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm27
+ROTATED (0, -90, 90) RELATIVE ana_arm27
+
+COMPONENT det_pos28 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm28
+ROTATED (0, -90, 90) RELATIVE ana_arm28
+
+COMPONENT det_pos29 = Arm()
+AT (-collimator_drop, 0, 0) RELATIVE ana_arm29
+ROTATED (0, -90, 90) RELATIVE ana_arm29
+
+/* The slits accept rays passing into the detector bank. */
+COMPONENT collim0 = Slit(xwidth = tube_diameter, yheight = tube_length / 2)
+AT (0, 0, 0) RELATIVE det_pos0
+GROUP Slits
+
+COMPONENT collim1 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos1
+GROUP Slits
+
+COMPONENT collim2 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos2
+GROUP Slits
+
+COMPONENT collim3 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos3
+GROUP Slits
+
+COMPONENT collim4 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos4
+GROUP Slits
+
+COMPONENT collim5 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos5
+GROUP Slits
+
+COMPONENT collim6 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos6
+GROUP Slits
+
+COMPONENT collim7 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos7
+GROUP Slits
+
+COMPONENT collim8 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos8
+GROUP Slits
+
+COMPONENT collim9 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos9
+GROUP Slits
+
+COMPONENT collim10 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos10
+GROUP Slits
+
+COMPONENT collim11 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos11
+GROUP Slits
+
+COMPONENT collim12 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos12
+GROUP Slits
+
+COMPONENT collim13 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos13
+GROUP Slits
+
+COMPONENT collim14 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos14
+GROUP Slits
+
+COMPONENT collim15 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos15
+GROUP Slits
+
+COMPONENT collim16 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos16
+GROUP Slits
+
+COMPONENT collim17 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos17
+GROUP Slits
+
+COMPONENT collim18 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos18
+GROUP Slits
+
+COMPONENT collim19 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos19
+GROUP Slits
+
+COMPONENT collim20 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos20
+GROUP Slits
+
+COMPONENT collim21 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos21
+GROUP Slits
+
+COMPONENT collim22 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos22
+GROUP Slits
+
+COMPONENT collim23 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos23
+GROUP Slits
+
+COMPONENT collim24 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos24
+GROUP Slits
+
+COMPONENT collim25 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos25
+GROUP Slits
+
+COMPONENT collim26 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos26
+GROUP Slits
+
+COMPONENT collim27 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos27
+GROUP Slits
+
+COMPONENT collim28 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos28
+GROUP Slits
+
+COMPONENT collim29 = COPY(collim0)
+AT (0, 0, 0) RELATIVE det_pos29
+GROUP Slits
+
+/* The ideal cylindrical monitors register a ray at the first tube it hits
+ * in the detector group. Each output file carries its tube and channel number. */
+COMPONENT tube1_det0 = Monitor_nD(
+    xwidth = tube_diameter, yheight = tube_length, radius = tube_diameter / 2,
+    restore_neutron = 1, options = tube_options, filename = "tube1_det0.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos0
+GROUP Detectors
+
+COMPONENT tube1_det1 = COPY(tube1_det0)(filename = "tube1_det1.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos1
+GROUP Detectors
+
+COMPONENT tube1_det2 = COPY(tube1_det0)(filename = "tube1_det2.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos2
+GROUP Detectors
+
+COMPONENT tube1_det3 = COPY(tube1_det0)(filename = "tube1_det3.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos3
+GROUP Detectors
+
+COMPONENT tube1_det4 = COPY(tube1_det0)(filename = "tube1_det4.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos4
+GROUP Detectors
+
+COMPONENT tube1_det5 = COPY(tube1_det0)(filename = "tube1_det5.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos5
+GROUP Detectors
+
+COMPONENT tube1_det6 = COPY(tube1_det0)(filename = "tube1_det6.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos6
+GROUP Detectors
+
+COMPONENT tube1_det7 = COPY(tube1_det0)(filename = "tube1_det7.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos7
+GROUP Detectors
+
+COMPONENT tube1_det8 = COPY(tube1_det0)(filename = "tube1_det8.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos8
+GROUP Detectors
+
+COMPONENT tube1_det9 = COPY(tube1_det0)(filename = "tube1_det9.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos9
+GROUP Detectors
+
+COMPONENT tube1_det10 = COPY(tube1_det0)(filename = "tube1_det10.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos10
+GROUP Detectors
+
+COMPONENT tube1_det11 = COPY(tube1_det0)(filename = "tube1_det11.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos11
+GROUP Detectors
+
+COMPONENT tube1_det12 = COPY(tube1_det0)(filename = "tube1_det12.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos12
+GROUP Detectors
+
+COMPONENT tube1_det13 = COPY(tube1_det0)(filename = "tube1_det13.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos13
+GROUP Detectors
+
+COMPONENT tube1_det14 = COPY(tube1_det0)(filename = "tube1_det14.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos14
+GROUP Detectors
+
+COMPONENT tube1_det15 = COPY(tube1_det0)(filename = "tube1_det15.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos15
+GROUP Detectors
+
+COMPONENT tube1_det16 = COPY(tube1_det0)(filename = "tube1_det16.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos16
+GROUP Detectors
+
+COMPONENT tube1_det17 = COPY(tube1_det0)(filename = "tube1_det17.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos17
+GROUP Detectors
+
+COMPONENT tube1_det18 = COPY(tube1_det0)(filename = "tube1_det18.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos18
+GROUP Detectors
+
+COMPONENT tube1_det19 = COPY(tube1_det0)(filename = "tube1_det19.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos19
+GROUP Detectors
+
+COMPONENT tube1_det20 = COPY(tube1_det0)(filename = "tube1_det20.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos20
+GROUP Detectors
+
+COMPONENT tube1_det21 = COPY(tube1_det0)(filename = "tube1_det21.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos21
+GROUP Detectors
+
+COMPONENT tube1_det22 = COPY(tube1_det0)(filename = "tube1_det22.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos22
+GROUP Detectors
+
+COMPONENT tube1_det23 = COPY(tube1_det0)(filename = "tube1_det23.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos23
+GROUP Detectors
+
+COMPONENT tube1_det24 = COPY(tube1_det0)(filename = "tube1_det24.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos24
+GROUP Detectors
+
+COMPONENT tube1_det25 = COPY(tube1_det0)(filename = "tube1_det25.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos25
+GROUP Detectors
+
+COMPONENT tube1_det26 = COPY(tube1_det0)(filename = "tube1_det26.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos26
+GROUP Detectors
+
+COMPONENT tube1_det27 = COPY(tube1_det0)(filename = "tube1_det27.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos27
+GROUP Detectors
+
+COMPONENT tube1_det28 = COPY(tube1_det0)(filename = "tube1_det28.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos28
+GROUP Detectors
+
+COMPONENT tube1_det29 = COPY(tube1_det0)(filename = "tube1_det29.dat")
+AT (-(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos29
+GROUP Detectors
+
+COMPONENT tube2_det0 = COPY(tube1_det0)(filename = "tube2_det0.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos0
+GROUP Detectors
+
+COMPONENT tube2_det1 = COPY(tube1_det0)(filename = "tube2_det1.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos1
+GROUP Detectors
+
+COMPONENT tube2_det2 = COPY(tube1_det0)(filename = "tube2_det2.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos2
+GROUP Detectors
+
+COMPONENT tube2_det3 = COPY(tube1_det0)(filename = "tube2_det3.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos3
+GROUP Detectors
+
+COMPONENT tube2_det4 = COPY(tube1_det0)(filename = "tube2_det4.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos4
+GROUP Detectors
+
+COMPONENT tube2_det5 = COPY(tube1_det0)(filename = "tube2_det5.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos5
+GROUP Detectors
+
+COMPONENT tube2_det6 = COPY(tube1_det0)(filename = "tube2_det6.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos6
+GROUP Detectors
+
+COMPONENT tube2_det7 = COPY(tube1_det0)(filename = "tube2_det7.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos7
+GROUP Detectors
+
+COMPONENT tube2_det8 = COPY(tube1_det0)(filename = "tube2_det8.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos8
+GROUP Detectors
+
+COMPONENT tube2_det9 = COPY(tube1_det0)(filename = "tube2_det9.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos9
+GROUP Detectors
+
+COMPONENT tube2_det10 = COPY(tube1_det0)(filename = "tube2_det10.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos10
+GROUP Detectors
+
+COMPONENT tube2_det11 = COPY(tube1_det0)(filename = "tube2_det11.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos11
+GROUP Detectors
+
+COMPONENT tube2_det12 = COPY(tube1_det0)(filename = "tube2_det12.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos12
+GROUP Detectors
+
+COMPONENT tube2_det13 = COPY(tube1_det0)(filename = "tube2_det13.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos13
+GROUP Detectors
+
+COMPONENT tube2_det14 = COPY(tube1_det0)(filename = "tube2_det14.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos14
+GROUP Detectors
+
+COMPONENT tube2_det15 = COPY(tube1_det0)(filename = "tube2_det15.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos15
+GROUP Detectors
+
+COMPONENT tube2_det16 = COPY(tube1_det0)(filename = "tube2_det16.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos16
+GROUP Detectors
+
+COMPONENT tube2_det17 = COPY(tube1_det0)(filename = "tube2_det17.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos17
+GROUP Detectors
+
+COMPONENT tube2_det18 = COPY(tube1_det0)(filename = "tube2_det18.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos18
+GROUP Detectors
+
+COMPONENT tube2_det19 = COPY(tube1_det0)(filename = "tube2_det19.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos19
+GROUP Detectors
+
+COMPONENT tube2_det20 = COPY(tube1_det0)(filename = "tube2_det20.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos20
+GROUP Detectors
+
+COMPONENT tube2_det21 = COPY(tube1_det0)(filename = "tube2_det21.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos21
+GROUP Detectors
+
+COMPONENT tube2_det22 = COPY(tube1_det0)(filename = "tube2_det22.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos22
+GROUP Detectors
+
+COMPONENT tube2_det23 = COPY(tube1_det0)(filename = "tube2_det23.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos23
+GROUP Detectors
+
+COMPONENT tube2_det24 = COPY(tube1_det0)(filename = "tube2_det24.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos24
+GROUP Detectors
+
+COMPONENT tube2_det25 = COPY(tube1_det0)(filename = "tube2_det25.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos25
+GROUP Detectors
+
+COMPONENT tube2_det26 = COPY(tube1_det0)(filename = "tube2_det26.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos26
+GROUP Detectors
+
+COMPONENT tube2_det27 = COPY(tube1_det0)(filename = "tube2_det27.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos27
+GROUP Detectors
+
+COMPONENT tube2_det28 = COPY(tube1_det0)(filename = "tube2_det28.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos28
+GROUP Detectors
+
+COMPONENT tube2_det29 = COPY(tube1_det0)(filename = "tube2_det29.dat")
+AT (+(tube_diameter + tube_gap) / 2, 0, detector_drop - collimator_drop) RELATIVE det_pos29
+GROUP Detectors
+
+END

@@ -1,11 +1,11 @@
 ############################################################################################
-#   ICONE wedgesdhaped TMR asssembly Ver.0.2                                                                  
-#   ICONE Flux file for Mcstas component Source_Gen
-#   Mean Emission from pH2 Moderator and Thermal Premoderator of (heightxwidth) = 4 x 6 cm² = 18cm²
-#   Derived from neutrons emanated with a divergence that lies within 
-#   a cone of 5° opening angle around the z-direction (normal of the moderator surface
-#   Be Source 80kW@25MeV (proton beam)  
-#   Source strength S = 4.4e+14 'fast neutrons'/second
+# ICONE wedge-shaped TMR assembly, version 0.2
+# Brightness spectrum for the McStas Source_gen component
+# Mean emission from the para-hydrogen moderator and thermal premoderator
+# Nominal moderator dimensions in the source description: 4 cm high by 6 cm wide
+# Neutrons sampled within a 5° opening-angle cone about the moderator-surface normal
+# Beryllium target, 80 kW proton beam at 25 MeV
+# Source strength: 4.4e+14 fast neutrons per second
 ############################################################################################
 # Wavelength [AA]   Brightness [n/s/cm²/sr/AA]
 0.1	2.09e+10
